@@ -2,7 +2,7 @@
 
 // Håll i synk med CACHE_NAME i service-worker.js vid varje ny version -
 // visas i Om appen så man snabbt kan se vilken version man faktiskt kör.
-const APP_VERSION = "v430";
+const APP_VERSION = "v431";
 
 const HEALTH_TYPES = [
   { key: "Sjuk", label: "Sjuk", color: "#E8C34D" },
@@ -5651,34 +5651,55 @@ function saveYearBackfill() {
   try { localStorage.setItem("year_backfill_v1", JSON.stringify(yearBackfill)); } catch (e) { /* ignore */ }
 }
 let yearBackfill = loadYearBackfill();
-// Räknar om sparad inmatning till antal pass + minuter per kategori.
-function yearBackfillBreakdown(year) {
-  const b = yearBackfill[String(year)];
-  const empty = { count: 0, minutes: 0, byCat: { kampsport: { count: 0, minutes: 0 }, kondition: { count: 0, minutes: 0 }, gym: { count: 0, minutes: 0 } } };
-  if (!b) return empty;
-  const cats = ["kampsport", "kondition", "gym"];
+// Antal veckor mellan två datum (inklusive båda), för "pass per vecka"-läget.
+function yearBackfillWeeks(from, to) {
+  const a = Date.parse(`${from}T00:00:00Z`), b = Date.parse(`${to}T00:00:00Z`);
+  if (isNaN(a) || isNaN(b) || b < a) return 0;
+  return ((b - a) / 86400000 + 1) / 7;
+}
+// Räknar om en sparad uppskattning (b) till antal pass + minuter, per träningstyp och kategori.
+function yearBackfillCompute(b) {
+  const out = { count: 0, minutes: 0, byType: {}, byCat: { kampsport: { count: 0, minutes: 0 }, kondition: { count: 0, minutes: 0 }, gym: { count: 0, minutes: 0 } } };
+  if (!b || typeof b !== "object") return out;
   const avg = Math.max(0, Number(b.avgMin) || 0);
-  const vals = cats.map((c) => Math.max(0, Number(b[c]) || 0));
+  let split = b.split;
+  const splitMode = b.splitMode || b.mode;
+  if (!split || typeof split !== "object") {
+    // Äldre format (v430): värden per kategori -> lägg på första typen i kategorin.
+    split = {};
+    ["kampsport", "kondition", "gym"].forEach((cat) => {
+      const t = trainingTypes.find((x) => x.category === cat);
+      if (t && Number(b[cat]) > 0) split[t.key] = Number(b[cat]);
+    });
+  }
+  const keys = Object.keys(split).filter((k) => Number(split[k]) > 0 && trainingTypes.some((t) => t.key === k));
+  const vals = keys.map((k) => Number(split[k]));
+  const sum = vals.reduce((x, y) => x + y, 0);
+  if (!keys.length || sum <= 0) return out;
   let counts;
-  if (b.mode === "count") {
+  if (splitMode === "count") {
     counts = vals.map((v) => Math.round(v));
   } else {
-    const total = Math.max(0, Math.round(Number(b.total) || 0));
-    const sum = vals.reduce((x, y) => x + y, 0);
-    counts = sum > 0 ? vals.map((v) => Math.round((total * v) / sum)) : [0, 0, 0];
-    // Avrundning kan ge ±1 fel - lägg skillnaden på största kategorin så totalen stämmer.
-    const diff = total - counts.reduce((x, y) => x + y, 0);
-    if (sum > 0 && diff !== 0) { const iMax = vals.indexOf(Math.max(...vals)); counts[iMax] += diff; }
+    const total = b.countMode === "perWeek"
+      ? Math.round(Math.max(0, Number(b.perWeek) || 0) * yearBackfillWeeks(b.from, b.to))
+      : Math.max(0, Math.round(Number(b.total) || 0));
+    // Största-återstod-metoden så att delarna alltid summerar exakt till totalen.
+    const raw = vals.map((v) => (total * v) / sum);
+    counts = raw.map(Math.floor);
+    let left = total - counts.reduce((x, y) => x + y, 0);
+    raw.map((r, idx) => ({ idx, frac: r - Math.floor(r) })).sort((p, q) => q.frac - p.frac).forEach((o) => { if (left > 0) { counts[o.idx]++; left--; } });
   }
-  const out = { count: 0, minutes: 0, byCat: {} };
-  cats.forEach((c, i) => {
-    const minutes = Math.round(counts[i] * avg);
-    out.byCat[c] = { count: counts[i], minutes };
-    out.count += counts[i];
+  keys.forEach((k, idx) => {
+    const minutes = Math.round(counts[idx] * avg);
+    out.byType[k] = { count: counts[idx], minutes };
+    out.count += counts[idx];
     out.minutes += minutes;
+    const cat = typeCategory(k);
+    if (out.byCat[cat]) { out.byCat[cat].count += counts[idx]; out.byCat[cat].minutes += minutes; }
   });
   return out;
 }
+function yearBackfillBreakdown(year) { return yearBackfillCompute(yearBackfill[String(year)]); }
 
 function loadWeeklyChallengeState() {
   try {
@@ -8687,6 +8708,7 @@ function renderTraning() {
         persistCalorieLog();
       }
       awardLogXpForDate("training", entry.date);
+      setTimeout(maybeOfferYearBackfill, 900);
     }
     workoutEntries.sort((a, b) => b.date.localeCompare(a.date));
     persistWorkouts();
@@ -8761,7 +8783,7 @@ function renderStats() {
     <div class="stat-row">
       ${statCardHtml("Vecka", weekE.length, sum(weekE))}
       ${statCardHtml("Månad", monthE.length, sum(monthE))}
-      ${statCardHtml("År", yearTrainingE.length, sum(yearTrainingE))}
+      ${statCardHtml("År", yearTrainingE.length + yearBackfillBreakdown(currentYear).count, sum(yearTrainingE) + yearBackfillBreakdown(currentYear).minutes)}
     </div>
 
     <div id="compareCardWrap">${compareCardHTML()}</div>
@@ -9131,9 +9153,11 @@ function wireCalorieHistoryListCardEvents() {
 function distributionCardHTML() {
   const currentYear = new Date().getFullYear();
   const yearE = workoutEntries.filter((e) => e.date.slice(0, 4) === String(currentYear));
+  const yearBackfillStats = yearBackfillBreakdown(currentYear);
   const yearByType = TYPE_KEYS.map((t) => {
     const arr = yearE.filter((e) => e.type === t);
-    return { type: t, count: arr.length, minutes: arr.reduce((s, e) => s + e.minutes, 0) };
+    const extra = yearBackfillStats.byType[t] || { count: 0, minutes: 0 };
+    return { type: t, count: arr.length + extra.count, minutes: arr.reduce((s, e) => s + e.minutes, 0) + extra.minutes };
   });
   const maxCount = Math.max(1, ...yearByType.map((r) => r.count));
   return `
@@ -15451,7 +15475,7 @@ function yearHeatmapHTML(year, trainingEntries) {
   `;
 }
 
-function openYearReviewModal() {
+function openYearReviewModal(yearArg) {
   pushModalHistoryIfNeeded();
   const currentMondayForYearReview = mondayOf(todayISO());
   if (weeklyMisc.yearReviewOpenedWeek !== currentMondayForYearReview) {
@@ -15460,7 +15484,17 @@ function openYearReviewModal() {
     checkWeeklyChallenges();
   }
   const isHealth = (e) => e.type === "Sjuk" || e.type === "Skadad";
-  const currentYear = new Date().getFullYear();
+  const currentYear = typeof yearArg === "number" ? yearArg : new Date().getFullYear();
+  const thisYear = new Date().getFullYear();
+  const yearChoices = (() => {
+    const ys = [thisYear, thisYear - 1];
+    workoutEntries.forEach((e) => ys.push(parseInt(e.date.slice(0, 4), 10)));
+    Object.keys(yearBackfill).forEach((k) => { if (/^\d{4}$/.test(k)) ys.push(parseInt(k, 10)); });
+    const min = Math.min(...ys.filter((y) => !isNaN(y)));
+    const out = [];
+    for (let y = thisYear; y >= min; y--) out.push(y);
+    return out;
+  })();
   const yearE = workoutEntries.filter((e) => e.date.slice(0, 4) === String(currentYear));
   const yearTrainingE = yearE.filter((e) => !isHealth(e));
   const yearHealthE = yearE.filter(isHealth);
@@ -15472,6 +15506,7 @@ function openYearReviewModal() {
 
   const countByType = {};
   yearTrainingE.forEach((e) => { countByType[e.type] = (countByType[e.type] || 0) + 1; });
+  Object.keys(backfill.byType).forEach((k) => { if (backfill.byType[k].count > 0 && TYPES[k]) countByType[k] = (countByType[k] || 0) + backfill.byType[k].count; });
   let topType = null;
   Object.keys(countByType).forEach((t) => {
     if (!topType || countByType[t] > countByType[topType]) topType = t;
@@ -15531,7 +15566,8 @@ function openYearReviewModal() {
         <div style="text-align:center;padding:4px 0 8px">
           <img src="${APP_ICON_IMG}" alt="Workout Tracker" style="width:48px;height:48px;border-radius:12px" />
         </div>
-        <h2>🎉 Din ${currentYear} hittills</h2>
+        <h2>🎉 Din ${currentYear}${currentYear === thisYear ? " hittills" : ""}</h2>
+        ${yearChoices.length > 1 ? `<div style="text-align:center;margin:-4px 0 10px"><select id="yearReviewYearSelect" style="width:auto;padding:6px 10px">${yearChoices.map((y) => `<option value="${y}" ${y === currentYear ? "selected" : ""}>${y}</option>`).join("")}</select></div>` : ""}
         <div class="card" style="background:var(--bg)">
           <div style="display:flex;justify-content:space-around;text-align:center">
             <div>
@@ -15595,101 +15631,177 @@ function openYearReviewModal() {
     </div>
   `;
   document.getElementById("yearBackfillBtn").addEventListener("click", () => openYearBackfillModal(currentYear));
+  const yearSel = document.getElementById("yearReviewYearSelect");
+  if (yearSel) yearSel.addEventListener("change", () => openYearReviewModal(parseInt(yearSel.value, 10)));
   document.getElementById("yearReviewCloseBtn").addEventListener("click", () => { modalRoot.innerHTML = ""; });
   document.getElementById("yearReviewOverlay").addEventListener("click", (e) => {
     if (e.target.id === "yearReviewOverlay") { modalRoot.innerHTML = ""; handleModalClosedByUser(); }
   });
 }
 
+function yearBackfillCategoryGroups() {
+  const groups = [
+    { cat: "kampsport", label: "🥋 Kampsport" },
+    { cat: "kondition", label: "🏃 Kondition" },
+    { cat: "gym", label: "🏋️ Styrka" },
+    { cat: null, label: "Övrigt" },
+  ];
+  return groups.map((g) => ({ ...g, types: trainingTypes.filter((t) => (g.cat === null ? !["kampsport", "kondition", "gym"].includes(t.category) : t.category === g.cat)) })).filter((g) => g.types.length);
+}
 function openYearBackfillModal(year) {
   const saved = yearBackfill[String(year)] || {};
-  let mode = saved.mode === "count" ? "count" : "pct";
-  const fieldStyle = "width:100%;text-align:center";
-  const v = (x) => (x != null && x !== "" && x !== 0 ? x : "");
-  modalRoot.innerHTML = `
+  const legacy = !saved.split && (saved.kampsport || saved.kondition || saved.gym);
+  const st = {
+    avgMin: saved.avgMin || "",
+    countMode: saved.countMode === "perWeek" ? "perWeek" : "total",
+    total: saved.total || "",
+    perWeek: saved.perWeek || "",
+    from: saved.from || "",
+    to: saved.to || "",
+    splitMode: (saved.splitMode || saved.mode) === "count" ? "count" : "pct",
+    split: {},
+  };
+  const initial = yearBackfillCompute(saved);
+  if (saved.split) Object.keys(saved.split).forEach((k) => { st.split[k] = saved.split[k]; });
+  else if (legacy) Object.keys(initial.byType).forEach((k) => { st.split[k] = (saved[(trainingTypes.find((t) => t.key === k) || {}).category] || ""); });
+  const defaultPeriod = () => {
+    const firstLogged = workoutEntries.filter((e) => e.date.slice(0, 4) === String(year) && e.type !== "Sjuk" && e.type !== "Skadad").map((e) => e.date).sort()[0];
+    let to;
+    if (firstLogged) { const d = new Date(`${firstLogged}T00:00:00Z`); d.setUTCDate(d.getUTCDate() - 1); to = d.toISOString().slice(0, 10); }
+    else to = year === new Date().getFullYear() ? todayISO() : `${year}-12-31`;
+    return { from: `${year}-01-01`, to };
+  };
+  const toBackfill = () => ({
+    v: 2,
+    avgMin: parseInt(st.avgMin, 10) || 0,
+    countMode: st.countMode,
+    total: parseInt(st.total, 10) || 0,
+    perWeek: parseFloat(String(st.perWeek).replace(",", ".")) || 0,
+    from: st.from, to: st.to,
+    splitMode: st.splitMode,
+    split: Object.fromEntries(Object.entries(st.split).map(([k, x]) => [k, parseFloat(String(x).replace(",", ".")) || 0]).filter(([, x]) => x > 0)),
+  });
+  const el = (id) => document.getElementById(id);
+  const chipStyle = (on) => (on ? `border-color:${tabColors.stats};background:${tabColors.stats}26;color:${tabColors.stats}` : "");
+  const unit = () => (st.splitMode === "pct" ? "%" : "st");
+  const updatePreview = () => {
+    const b = yearBackfillCompute(toBackfill());
+    const p = el("ybPreview");
+    if (!p) return;
+    const parts = [];
+    ["kampsport", "kondition", "gym"].forEach((c) => { if (b.byCat[c].count) parts.push(`${{ kampsport: "🥋", kondition: "🏃", gym: "🏋️" }[c]} ${b.byCat[c].count}`); });
+    p.textContent = b.count > 0 ? `≈ ${b.count} pass · ${fmtMinutes(b.minutes)}${parts.length ? ` (${parts.join(" · ")})` : ""}` : "";
+  };
+  const render = () => {
+    const groups = yearBackfillCategoryGroups();
+    modalRoot.innerHTML = `
     <div class="modal-overlay" id="yearBackfillOverlay">
       <div class="modal-sheet">
-        <h2>➕ Pass som inte loggats</h2>
-        <p style="font-size:12.5px;color:var(--muted)">Träning du gjorde ${year} innan du började logga i appen. Det här räknas bara in i årskrönikan – inte i streaks, prestationer eller XP.</p>
-        <div class="row" style="gap:10px;margin-bottom:12px">
-          <div style="flex:1"><div class="field-label" style="margin-bottom:4px">Minuter per pass (snitt)</div>
-            <input type="number" inputmode="numeric" min="0" id="ybAvg" value="${v(saved.avgMin)}" placeholder="t.ex. 60" style="${fieldStyle}" /></div>
-          <div style="flex:1" id="ybTotalWrap"><div class="field-label" style="margin-bottom:4px">Antal pass totalt</div>
-            <input type="number" inputmode="numeric" min="0" id="ybTotal" value="${v(saved.total)}" placeholder="t.ex. 80" style="${fieldStyle}" /></div>
-        </div>
-        <div class="field-label" style="margin-bottom:4px">Fördela på kategori</div>
+        <h2>➕ Pass som inte loggats ${year}</h2>
+        <p style="font-size:12.5px;color:var(--muted)">Träning du gjorde ${year} utan att logga den i appen. Det här räknas bara in i statistiken för året och årskrönikan – inte i streaks, prestationer eller XP.</p>
+        <div class="field-label" style="margin-bottom:4px">Minuter per pass (snitt)</div>
+        <input type="number" inputmode="numeric" min="0" id="ybAvg" value="${st.avgMin}" placeholder="t.ex. 60" style="width:100%;text-align:center;margin-bottom:12px" />
+        ${st.splitMode === "pct" ? `
+          <div class="field-label" style="margin-bottom:4px">Hur många pass?</div>
+          <div class="row" style="gap:8px;margin-bottom:8px">
+            <button class="chip" id="ybCountTotal" type="button" style="${chipStyle(st.countMode === "total")}">Totalt antal</button>
+            <button class="chip" id="ybCountWeek" type="button" style="${chipStyle(st.countMode === "perWeek")}">Pass per vecka</button>
+          </div>
+          ${st.countMode === "total" ? `
+            <input type="number" inputmode="numeric" min="0" id="ybTotal" value="${st.total}" placeholder="t.ex. 80" style="width:100%;text-align:center;margin-bottom:12px" />
+          ` : `
+            <div class="row" style="gap:8px;margin-bottom:6px">
+              <div style="flex:1"><div style="font-size:11.5px;color:var(--muted2);margin-bottom:3px">Pass i veckan</div><input type="number" inputmode="decimal" min="0" step="0.5" id="ybPerWeek" value="${st.perWeek}" placeholder="t.ex. 3" style="width:100%;text-align:center" /></div>
+              <div style="flex:1.2"><div style="font-size:11.5px;color:var(--muted2);margin-bottom:3px">Från</div><input type="date" id="ybFrom" value="${st.from}" style="width:100%" /></div>
+              <div style="flex:1.2"><div style="font-size:11.5px;color:var(--muted2);margin-bottom:3px">Till</div><input type="date" id="ybTo" value="${st.to}" style="width:100%" /></div>
+            </div>
+            <div style="font-size:11.5px;color:var(--muted2);margin-bottom:12px">Välj perioden innan du började logga, så att inget räknas dubbelt.</div>
+          `}
+        ` : ""}
+        <div class="field-label" style="margin-bottom:4px">Fördela på träningstyp</div>
         <div class="row" style="gap:8px;margin-bottom:10px">
-          <button class="chip" id="ybModePct" type="button">Procent</button>
-          <button class="chip" id="ybModeCount" type="button">Antal pass</button>
+          <button class="chip" id="ybModePct" type="button" style="${chipStyle(st.splitMode === "pct")}">Procent</button>
+          <button class="chip" id="ybModeCount" type="button" style="${chipStyle(st.splitMode === "count")}">Antal pass</button>
         </div>
-        <div class="row" style="gap:8px;margin-bottom:6px">
-          <div style="flex:1;text-align:center"><div style="font-size:12px;margin-bottom:4px">🥋 Kampsport</div>
-            <input type="number" inputmode="numeric" min="0" id="ybKampsport" value="${v(saved.kampsport)}" style="${fieldStyle}" /></div>
-          <div style="flex:1;text-align:center"><div style="font-size:12px;margin-bottom:4px">🏃 Kondition</div>
-            <input type="number" inputmode="numeric" min="0" id="ybKondition" value="${v(saved.kondition)}" style="${fieldStyle}" /></div>
-          <div style="flex:1;text-align:center"><div style="font-size:12px;margin-bottom:4px">🏋️ Styrka</div>
-            <input type="number" inputmode="numeric" min="0" id="ybGym" value="${v(saved.gym)}" style="${fieldStyle}" /></div>
-        </div>
-        <div id="ybPreview" style="font-size:12.5px;color:var(--muted);text-align:center;min-height:18px;margin-bottom:10px"></div>
+        ${groups.map((g) => `
+          <div style="font-size:12px;font-weight:700;color:var(--muted);margin:8px 0 4px">${g.label}</div>
+          ${g.types.map((t) => `
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+              <span style="flex:1;font-size:13px;font-weight:600;color:${t.color}">${escapeHtml(t.label)}</span>
+              <input type="number" inputmode="decimal" min="0" data-yb-split="${escapeHtml(t.key)}" value="${st.split[t.key] != null && st.split[t.key] !== 0 ? st.split[t.key] : ""}" placeholder="${unit()}" style="width:72px;text-align:center" />
+            </div>
+          `).join("")}
+        `).join("")}
+        <div id="ybPreview" style="font-size:12.5px;color:var(--muted);text-align:center;min-height:18px;margin:10px 0"></div>
         <div id="ybError" class="status-msg err" style="display:none;margin-bottom:10px"></div>
         <button class="modal-btn primary" id="ybSaveBtn" style="width:100%">Spara</button>
         ${yearBackfillBreakdown(year).count > 0 ? `<button class="modal-btn secondary" id="ybClearBtn" style="width:100%;margin-top:8px">Ta bort uppskattningen</button>` : ""}
         <div class="modal-close" id="ybCancelBtn">Avbryt</div>
       </div>
-    </div>
-  `;
-  const el = (id) => document.getElementById(id);
-  const read = () => ({
-    mode,
-    total: parseInt(el("ybTotal").value, 10),
-    avgMin: parseInt(el("ybAvg").value, 10),
-    kampsport: parseFloat(el("ybKampsport").value),
-    kondition: parseFloat(el("ybKondition").value),
-    gym: parseFloat(el("ybGym").value),
-  });
-  const norm = (x) => ({ ...x, total: isNaN(x.total) ? 0 : x.total, avgMin: isNaN(x.avgMin) ? 0 : x.avgMin,
-    kampsport: isNaN(x.kampsport) ? 0 : x.kampsport, kondition: isNaN(x.kondition) ? 0 : x.kondition, gym: isNaN(x.gym) ? 0 : x.gym });
-  const refresh = () => {
-    const activeStyle = `border-color:${tabColors.stats};background:${tabColors.stats}26;color:${tabColors.stats}`;
-    el("ybModePct").style.cssText = mode === "pct" ? activeStyle : "";
-    el("ybModeCount").style.cssText = mode === "count" ? activeStyle : "";
-    el("ybTotalWrap").style.display = mode === "pct" ? "" : "none";
-    const unit = mode === "pct" ? "%" : "st";
-    ["ybKampsport", "ybKondition", "ybGym"].forEach((id) => { el(id).placeholder = unit; });
-    const key = String(year);
-    const prev = yearBackfill[key];
-    yearBackfill[key] = norm(read());
-    const b = yearBackfillBreakdown(year);
-    if (prev) yearBackfill[key] = prev; else delete yearBackfill[key];
-    el("ybPreview").textContent = b.count > 0
-      ? `≈ ${b.count} pass · ${fmtMinutes(b.minutes)} (🥋 ${b.byCat.kampsport.count} · 🏃 ${b.byCat.kondition.count} · 🏋️ ${b.byCat.gym.count})`
-      : "";
+    </div>`;
+    const bindInput = (id, key) => { const n = el(id); if (n) n.addEventListener("input", () => { st[key] = n.value; updatePreview(); }); };
+    bindInput("ybAvg", "avgMin"); bindInput("ybTotal", "total"); bindInput("ybPerWeek", "perWeek"); bindInput("ybFrom", "from"); bindInput("ybTo", "to");
+    modalRoot.querySelectorAll("[data-yb-split]").forEach((n) => n.addEventListener("input", () => { st.split[n.dataset.ybSplit] = n.value; updatePreview(); }));
+    const on = (id, fn) => { const n = el(id); if (n) n.addEventListener("click", fn); };
+    on("ybCountTotal", () => { st.countMode = "total"; render(); });
+    on("ybCountWeek", () => {
+      st.countMode = "perWeek";
+      if (!st.from || !st.to) { const d = defaultPeriod(); st.from = st.from || d.from; st.to = st.to || d.to; }
+      render();
+    });
+    // Procent och antal betyder olika saker - nollställ fälten när man byter läge.
+    on("ybModePct", () => { if (st.splitMode !== "pct") { st.splitMode = "pct"; st.split = {}; } render(); });
+    on("ybModeCount", () => { if (st.splitMode !== "count") { st.splitMode = "count"; st.split = {}; } render(); });
+    on("ybSaveBtn", () => {
+      const b = toBackfill();
+      const fail = (msg) => { const err = el("ybError"); err.textContent = msg; err.style.display = ""; };
+      if (b.avgMin <= 0) return fail("Fyll i snittiden per pass i minuter.");
+      if (!Object.keys(b.split).length) return fail("Fyll i minst en träningstyp.");
+      if (b.splitMode === "pct" && b.countMode === "total" && b.total <= 0) return fail("Fyll i hur många pass du gjorde totalt.");
+      if (b.splitMode === "pct" && b.countMode === "perWeek" && (b.perWeek <= 0 || yearBackfillWeeks(b.from, b.to) <= 0)) return fail("Fyll i pass per vecka och en giltig period.");
+      yearBackfill[String(year)] = b;
+      saveYearBackfill();
+      vibrate();
+      openYearReviewModal(year);
+    });
+    on("ybClearBtn", () => {
+      // Nollställs istället för att tas bort, annars läggs den tillbaka av nästa synk (additiv sammanslagning).
+      yearBackfill[String(year)] = { v: 2, avgMin: 0, countMode: "total", total: 0, splitMode: "pct", split: {} };
+      saveYearBackfill();
+      openYearReviewModal(year);
+    });
+    on("ybCancelBtn", () => openYearReviewModal(year));
+    el("yearBackfillOverlay").addEventListener("click", (e) => { if (e.target.id === "yearBackfillOverlay") openYearReviewModal(year); });
+    updatePreview();
   };
-  ["ybTotal", "ybAvg", "ybKampsport", "ybKondition", "ybGym"].forEach((id) => el(id).addEventListener("input", refresh));
-  el("ybModePct").addEventListener("click", () => { mode = "pct"; refresh(); });
-  el("ybModeCount").addEventListener("click", () => { mode = "count"; refresh(); });
-  el("ybSaveBtn").addEventListener("click", () => {
-    const x = norm(read());
-    const catSum = x.kampsport + x.kondition + x.gym;
-    const err = el("ybError");
-    const fail = (msg) => { err.textContent = msg; err.style.display = ""; };
-    if (x.avgMin <= 0) return fail("Fyll i snittiden per pass i minuter.");
-    if (catSum <= 0) return fail("Fyll i minst en kategori.");
-    if (mode === "pct" && x.total <= 0) return fail("Fyll i hur många pass du gjorde totalt.");
-    yearBackfill[String(year)] = x;
-    saveYearBackfill();
-    vibrate();
-    openYearReviewModal();
-  });
-  const clearBtn = el("ybClearBtn");
-  if (clearBtn) clearBtn.addEventListener("click", () => {
-    // Nollställs istället för att tas bort, annars läggs den tillbaka av nästa synk (additiv sammanslagning).
-    yearBackfill[String(year)] = { mode: "pct", total: 0, avgMin: 0, kampsport: 0, kondition: 0, gym: 0 };
-    saveYearBackfill(); openYearReviewModal();
-  });
-  el("ybCancelBtn").addEventListener("click", () => openYearReviewModal());
-  el("yearBackfillOverlay").addEventListener("click", (e) => { if (e.target.id === "yearBackfillOverlay") openYearReviewModal(); });
-  refresh();
+  render();
+}
+
+// Erbjuder en gång (för nya användare) att lägga in träning från tiden innan appen användes.
+function maybeOfferYearBackfill() {
+  if (modalRoot.innerHTML.trim()) return;
+  if (yearBackfill._promptShown) return;
+  const real = workoutEntries.filter((e) => e.type !== "Sjuk" && e.type !== "Skadad");
+  if (!real.length || real.length > 3) return;
+  const year = new Date().getFullYear();
+  if (yearBackfillBreakdown(year).count > 0) return;
+  const first = real.map((e) => e.date).sort()[0];
+  if (first.slice(5) < "01-15") return; // började logga i början av året - inget att fylla på
+  yearBackfill._promptShown = true;
+  saveYearBackfill();
+  pushModalHistoryIfNeeded();
+  modalRoot.innerHTML = `
+    <div class="modal-overlay" id="ybOfferOverlay">
+      <div class="modal-sheet">
+        <h2>Tränade du innan du började logga?</h2>
+        <p>Du kan lägga in ungefär hur mycket du tränat i år innan appen, så att statistiken och årskrönikan blir rättvisa. Det påverkar inte streaks eller prestationer.</p>
+        <button class="modal-btn primary" id="ybOfferYes" style="width:100%">Lägg till nu</button>
+        <div class="modal-close" id="ybOfferNo">Inte nu</div>
+      </div>
+    </div>`;
+  document.getElementById("ybOfferYes").addEventListener("click", () => openYearBackfillModal(year));
+  document.getElementById("ybOfferNo").addEventListener("click", () => { modalRoot.innerHTML = ""; });
+  document.getElementById("ybOfferOverlay").addEventListener("click", (e) => { if (e.target.id === "ybOfferOverlay") { modalRoot.innerHTML = ""; handleModalClosedByUser(); } });
 }
 
 /* ---------------- Automatic backup reminder (every 14 days) ---------------- */
