@@ -2,7 +2,7 @@
 
 // Håll i synk med CACHE_NAME i service-worker.js vid varje ny version -
 // visas i Om appen så man snabbt kan se vilken version man faktiskt kör.
-const APP_VERSION = "v429";
+const APP_VERSION = "v430";
 
 const HEALTH_TYPES = [
   { key: "Sjuk", label: "Sjuk", color: "#E8C34D" },
@@ -5635,6 +5635,51 @@ function saveWeeklyMisc() {
 }
 let weeklyMisc = loadWeeklyMisc();
 
+/* ---- Uppskattade pass som aldrig loggats (t.ex. innan man började använda appen) ----
+   Räknas ENDAST in i årskrönikan - aldrig som riktiga pass, så streaks, prestationer,
+   XP och historik påverkas inte. Per år: { mode: "pct"|"count", total, avgMin,
+   kampsport, kondition, gym } (kategorivärdena är procent eller antal beroende på mode). */
+function loadYearBackfill() {
+  try {
+    const raw = localStorage.getItem("year_backfill_v1");
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch (e) { /* fall through */ }
+  return {};
+}
+function saveYearBackfill() {
+  try { localStorage.setItem("year_backfill_v1", JSON.stringify(yearBackfill)); } catch (e) { /* ignore */ }
+}
+let yearBackfill = loadYearBackfill();
+// Räknar om sparad inmatning till antal pass + minuter per kategori.
+function yearBackfillBreakdown(year) {
+  const b = yearBackfill[String(year)];
+  const empty = { count: 0, minutes: 0, byCat: { kampsport: { count: 0, minutes: 0 }, kondition: { count: 0, minutes: 0 }, gym: { count: 0, minutes: 0 } } };
+  if (!b) return empty;
+  const cats = ["kampsport", "kondition", "gym"];
+  const avg = Math.max(0, Number(b.avgMin) || 0);
+  const vals = cats.map((c) => Math.max(0, Number(b[c]) || 0));
+  let counts;
+  if (b.mode === "count") {
+    counts = vals.map((v) => Math.round(v));
+  } else {
+    const total = Math.max(0, Math.round(Number(b.total) || 0));
+    const sum = vals.reduce((x, y) => x + y, 0);
+    counts = sum > 0 ? vals.map((v) => Math.round((total * v) / sum)) : [0, 0, 0];
+    // Avrundning kan ge ±1 fel - lägg skillnaden på största kategorin så totalen stämmer.
+    const diff = total - counts.reduce((x, y) => x + y, 0);
+    if (sum > 0 && diff !== 0) { const iMax = vals.indexOf(Math.max(...vals)); counts[iMax] += diff; }
+  }
+  const out = { count: 0, minutes: 0, byCat: {} };
+  cats.forEach((c, i) => {
+    const minutes = Math.round(counts[i] * avg);
+    out.byCat[c] = { count: counts[i], minutes };
+    out.count += counts[i];
+    out.minutes += minutes;
+  });
+  return out;
+}
+
 function loadWeeklyChallengeState() {
   try {
     const raw = localStorage.getItem("weekly_challenge_state_v1");
@@ -10481,6 +10526,7 @@ function buildSettingsPayload() {
     weeklyChallengeXp,
     weeklyChallengeHistory,
     weeklyMisc,
+    yearBackfill,
   };
 }
 
@@ -11148,6 +11194,11 @@ function importBackupFile(file) {
         saveWeeklyMisc();
         restoredSomething = true;
       }
+      if (data.yearBackfill && typeof data.yearBackfill === "object" && !Array.isArray(data.yearBackfill)) {
+        yearBackfill = data.yearBackfill;
+        saveYearBackfill();
+        restoredSomething = true;
+      }
       if (!restoredSomething) throw new Error("Tom fil");
       showModalStatus("Data återställd från backup.", "ok");
       render();
@@ -11337,6 +11388,7 @@ function mergeRemoteStateIntoLocal(remote) {
     }
     if (remote.weeklyChallengeState && typeof remote.weeklyChallengeState === "object") { weeklyChallengeState = remote.weeklyChallengeState; saveWeeklyChallengeState(); }
     if (remote.weeklyMisc && typeof remote.weeklyMisc === "object") { weeklyMisc = remote.weeklyMisc; saveWeeklyMisc(); }
+    if (remote.yearBackfill && typeof remote.yearBackfill === "object" && !Array.isArray(remote.yearBackfill)) { yearBackfill = { ...remote.yearBackfill, ...yearBackfill }; saveYearBackfill(); }
 
     if (Array.isArray(remote.trainingTypes) && remote.trainingTypes.length) { trainingTypes = remote.trainingTypes; saveTrainingTypes(); rebuildTypes(); }
     if (remote.tabColors && typeof remote.tabColors === "object") { tabColors = { ...TAB_COLOR_DEFAULTS, ...remote.tabColors }; saveTabColors(); }
@@ -12016,7 +12068,7 @@ const CLOUD_SYNC_TRIGGER_FNS = [
   "saveWeeklyChallengeHistory", "saveSubmissionBingoEnabled", "saveShowSubmissionBingo", "saveBingoCard", "saveBingoHistory",
   "saveBingoXp", "saveBingoLifetimeStats", "saveBgUnlockedAchievements", "saveAchievementPrestige", "savePrestigeXp",
   "savePrestigeBaseline", "savePrestigeConsumedIds", "savePrestigeStreakResetAt", "saveCalorieGoal", "saveShowFoodSearch",
-  "saveFoodFavorites", "saveSavedMeals",
+  "saveFoodFavorites", "saveSavedMeals", "saveYearBackfill",
 ];
 function installCloudSyncHooks() {
   CLOUD_SYNC_TRIGGER_FNS.forEach((name) => {
@@ -15414,7 +15466,9 @@ function openYearReviewModal() {
   const yearHealthE = yearE.filter(isHealth);
   const yearSickCount = yearHealthE.filter((e) => e.type === "Sjuk").length;
   const yearInjuredCount = yearHealthE.filter((e) => e.type === "Skadad").length;
-  const totalMinutes = yearTrainingE.reduce((s, e) => s + e.minutes, 0);
+  const backfill = yearBackfillBreakdown(currentYear);
+  const totalMinutes = yearTrainingE.reduce((s, e) => s + e.minutes, 0) + backfill.minutes;
+  const totalSessions = yearTrainingE.length + backfill.count;
 
   const countByType = {};
   yearTrainingE.forEach((e) => { countByType[e.type] = (countByType[e.type] || 0) + 1; });
@@ -15438,9 +15492,9 @@ function openYearReviewModal() {
   const peakWeekCount = Math.max(0, ...Object.values(weekCounts));
   const longestStreak = computeLongestStreakInYear(currentYear);
 
-  const martialMinutes = yearTrainingE.filter(isMartialArts).reduce((s, e) => s + e.minutes, 0);
-  const cardioMinutes = yearTrainingE.filter(isCardio).reduce((s, e) => s + e.minutes, 0);
-  const gymMinutes = yearTrainingE.filter(isGymType).reduce((s, e) => s + e.minutes, 0);
+  const martialMinutes = yearTrainingE.filter(isMartialArts).reduce((s, e) => s + e.minutes, 0) + backfill.byCat.kampsport.minutes;
+  const cardioMinutes = yearTrainingE.filter(isCardio).reduce((s, e) => s + e.minutes, 0) + backfill.byCat.kondition.minutes;
+  const gymMinutes = yearTrainingE.filter(isGymType).reduce((s, e) => s + e.minutes, 0) + backfill.byCat.gym.minutes;
 
   const yearGymEntries = yearTrainingE.filter((e) => e.type === "Gym");
   const yearGymSplitCounts = {};
@@ -15481,7 +15535,7 @@ function openYearReviewModal() {
         <div class="card" style="background:var(--bg)">
           <div style="display:flex;justify-content:space-around;text-align:center">
             <div>
-              <div style="font-size:26px;font-weight:700;color:${tabColors.stats}">${yearTrainingE.length}</div>
+              <div style="font-size:26px;font-weight:700;color:${tabColors.stats}">${totalSessions}</div>
               <div style="font-size:11px;color:var(--muted2)">tränade pass</div>
             </div>
             <div>
@@ -15489,6 +15543,10 @@ function openYearReviewModal() {
               <div style="font-size:11px;color:var(--muted2)">total tid</div>
             </div>
           </div>
+        </div>
+        <div style="text-align:center;margin:-4px 0 10px">
+          ${backfill.count > 0 ? `<div style="font-size:11.5px;color:var(--muted2);margin-bottom:4px">varav ${backfill.count} uppskattade pass som inte loggats i appen</div>` : ""}
+          <button id="yearBackfillBtn" style="background:none;border:none;color:${tabColors.stats};font-size:12.5px;font-weight:600;cursor:pointer;font-family:inherit;padding:4px;text-decoration:underline">${backfill.count > 0 ? "Ändra uppskattade pass" : "➕ Lägg till pass som inte loggats"}</button>
         </div>
         <div class="card" style="background:var(--bg)">
           <div class="card-label" style="margin-bottom:8px">Tid per kategori</div>
@@ -15536,10 +15594,102 @@ function openYearReviewModal() {
       </div>
     </div>
   `;
+  document.getElementById("yearBackfillBtn").addEventListener("click", () => openYearBackfillModal(currentYear));
   document.getElementById("yearReviewCloseBtn").addEventListener("click", () => { modalRoot.innerHTML = ""; });
   document.getElementById("yearReviewOverlay").addEventListener("click", (e) => {
     if (e.target.id === "yearReviewOverlay") { modalRoot.innerHTML = ""; handleModalClosedByUser(); }
   });
+}
+
+function openYearBackfillModal(year) {
+  const saved = yearBackfill[String(year)] || {};
+  let mode = saved.mode === "count" ? "count" : "pct";
+  const fieldStyle = "width:100%;text-align:center";
+  const v = (x) => (x != null && x !== "" && x !== 0 ? x : "");
+  modalRoot.innerHTML = `
+    <div class="modal-overlay" id="yearBackfillOverlay">
+      <div class="modal-sheet">
+        <h2>➕ Pass som inte loggats</h2>
+        <p style="font-size:12.5px;color:var(--muted)">Träning du gjorde ${year} innan du började logga i appen. Det här räknas bara in i årskrönikan – inte i streaks, prestationer eller XP.</p>
+        <div class="row" style="gap:10px;margin-bottom:12px">
+          <div style="flex:1"><div class="field-label" style="margin-bottom:4px">Minuter per pass (snitt)</div>
+            <input type="number" inputmode="numeric" min="0" id="ybAvg" value="${v(saved.avgMin)}" placeholder="t.ex. 60" style="${fieldStyle}" /></div>
+          <div style="flex:1" id="ybTotalWrap"><div class="field-label" style="margin-bottom:4px">Antal pass totalt</div>
+            <input type="number" inputmode="numeric" min="0" id="ybTotal" value="${v(saved.total)}" placeholder="t.ex. 80" style="${fieldStyle}" /></div>
+        </div>
+        <div class="field-label" style="margin-bottom:4px">Fördela på kategori</div>
+        <div class="row" style="gap:8px;margin-bottom:10px">
+          <button class="chip" id="ybModePct" type="button">Procent</button>
+          <button class="chip" id="ybModeCount" type="button">Antal pass</button>
+        </div>
+        <div class="row" style="gap:8px;margin-bottom:6px">
+          <div style="flex:1;text-align:center"><div style="font-size:12px;margin-bottom:4px">🥋 Kampsport</div>
+            <input type="number" inputmode="numeric" min="0" id="ybKampsport" value="${v(saved.kampsport)}" style="${fieldStyle}" /></div>
+          <div style="flex:1;text-align:center"><div style="font-size:12px;margin-bottom:4px">🏃 Kondition</div>
+            <input type="number" inputmode="numeric" min="0" id="ybKondition" value="${v(saved.kondition)}" style="${fieldStyle}" /></div>
+          <div style="flex:1;text-align:center"><div style="font-size:12px;margin-bottom:4px">🏋️ Styrka</div>
+            <input type="number" inputmode="numeric" min="0" id="ybGym" value="${v(saved.gym)}" style="${fieldStyle}" /></div>
+        </div>
+        <div id="ybPreview" style="font-size:12.5px;color:var(--muted);text-align:center;min-height:18px;margin-bottom:10px"></div>
+        <div id="ybError" class="status-msg err" style="display:none;margin-bottom:10px"></div>
+        <button class="modal-btn primary" id="ybSaveBtn" style="width:100%">Spara</button>
+        ${yearBackfillBreakdown(year).count > 0 ? `<button class="modal-btn secondary" id="ybClearBtn" style="width:100%;margin-top:8px">Ta bort uppskattningen</button>` : ""}
+        <div class="modal-close" id="ybCancelBtn">Avbryt</div>
+      </div>
+    </div>
+  `;
+  const el = (id) => document.getElementById(id);
+  const read = () => ({
+    mode,
+    total: parseInt(el("ybTotal").value, 10),
+    avgMin: parseInt(el("ybAvg").value, 10),
+    kampsport: parseFloat(el("ybKampsport").value),
+    kondition: parseFloat(el("ybKondition").value),
+    gym: parseFloat(el("ybGym").value),
+  });
+  const norm = (x) => ({ ...x, total: isNaN(x.total) ? 0 : x.total, avgMin: isNaN(x.avgMin) ? 0 : x.avgMin,
+    kampsport: isNaN(x.kampsport) ? 0 : x.kampsport, kondition: isNaN(x.kondition) ? 0 : x.kondition, gym: isNaN(x.gym) ? 0 : x.gym });
+  const refresh = () => {
+    const activeStyle = `border-color:${tabColors.stats};background:${tabColors.stats}26;color:${tabColors.stats}`;
+    el("ybModePct").style.cssText = mode === "pct" ? activeStyle : "";
+    el("ybModeCount").style.cssText = mode === "count" ? activeStyle : "";
+    el("ybTotalWrap").style.display = mode === "pct" ? "" : "none";
+    const unit = mode === "pct" ? "%" : "st";
+    ["ybKampsport", "ybKondition", "ybGym"].forEach((id) => { el(id).placeholder = unit; });
+    const key = String(year);
+    const prev = yearBackfill[key];
+    yearBackfill[key] = norm(read());
+    const b = yearBackfillBreakdown(year);
+    if (prev) yearBackfill[key] = prev; else delete yearBackfill[key];
+    el("ybPreview").textContent = b.count > 0
+      ? `≈ ${b.count} pass · ${fmtMinutes(b.minutes)} (🥋 ${b.byCat.kampsport.count} · 🏃 ${b.byCat.kondition.count} · 🏋️ ${b.byCat.gym.count})`
+      : "";
+  };
+  ["ybTotal", "ybAvg", "ybKampsport", "ybKondition", "ybGym"].forEach((id) => el(id).addEventListener("input", refresh));
+  el("ybModePct").addEventListener("click", () => { mode = "pct"; refresh(); });
+  el("ybModeCount").addEventListener("click", () => { mode = "count"; refresh(); });
+  el("ybSaveBtn").addEventListener("click", () => {
+    const x = norm(read());
+    const catSum = x.kampsport + x.kondition + x.gym;
+    const err = el("ybError");
+    const fail = (msg) => { err.textContent = msg; err.style.display = ""; };
+    if (x.avgMin <= 0) return fail("Fyll i snittiden per pass i minuter.");
+    if (catSum <= 0) return fail("Fyll i minst en kategori.");
+    if (mode === "pct" && x.total <= 0) return fail("Fyll i hur många pass du gjorde totalt.");
+    yearBackfill[String(year)] = x;
+    saveYearBackfill();
+    vibrate();
+    openYearReviewModal();
+  });
+  const clearBtn = el("ybClearBtn");
+  if (clearBtn) clearBtn.addEventListener("click", () => {
+    // Nollställs istället för att tas bort, annars läggs den tillbaka av nästa synk (additiv sammanslagning).
+    yearBackfill[String(year)] = { mode: "pct", total: 0, avgMin: 0, kampsport: 0, kondition: 0, gym: 0 };
+    saveYearBackfill(); openYearReviewModal();
+  });
+  el("ybCancelBtn").addEventListener("click", () => openYearReviewModal());
+  el("yearBackfillOverlay").addEventListener("click", (e) => { if (e.target.id === "yearBackfillOverlay") openYearReviewModal(); });
+  refresh();
 }
 
 /* ---------------- Automatic backup reminder (every 14 days) ---------------- */
